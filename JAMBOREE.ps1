@@ -2505,7 +2505,7 @@ Function FixTCLTK {
     # Skip if tkinter already works
     & $pythonExe -c "import tkinter" >$null 2>$null
     if ($LASTEXITCODE -eq 0) {
-        Write-Message -Type "INFO" -Message "tkinter already working — skipping."
+        Write-Message -Type "INFO" -Message "tkinter already working - skipping."
         return
     }
 
@@ -2538,7 +2538,7 @@ Function FixTCLTK {
 
     $dllSrc   = "$extractDir\DLLs"
 
-    # DLLs → python root
+    # DLLs -> python root
     foreach ($f in '_tkinter.pyd', 'tcl86t.dll', 'tk86t.dll') {
         $src = "$dllSrc\$f"
         if (Test-Path $src) { Copy-Item $src "$pyRoot\$f" -Force }
@@ -2571,7 +2571,7 @@ Function FixTCLTK {
     if ($LASTEXITCODE -eq 0) {
         Write-Message -Type "INFO" -Message "tkinter installed successfully."
     } else {
-        Write-Message -Type "WARNING" -Message "Verification failed — check Python version compatibility."
+        Write-Message -Type "WARNING" -Message "Verification failed - check Python version compatibility."
     }
 }
 
