@@ -1,0 +1,17 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  jamboree:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Static checks for JAMBOREE.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\.github\scripts\Check-Jamboree.ps1

@@ -5,6 +5,11 @@ param(
     [string]$Command
 )
 
+# functions that exist before this script defines its own, so -Command only matches JAMBOREE's functions
+$Global:BuiltinFunctionNames = (Get-ChildItem Function:\).Name
+# -Headless 1: run -Command without the GUI or popups
+if ($Headless) { $Global:NOGUI = '1' }
+
 # function for messages
 #$ErrorActionPreference="Continue"
 $Global:VerNum = 'JAMBOREE 5.9.4'
@@ -626,39 +631,102 @@ Start-Process -FilePath "$VARCD\python\tools\Scripts\objection.exe" -WorkingDire
 }
 
 ############# downloadFile
-function downloadFile($url, $file) {
+# $sha256 is optional: when the publisher gives a SHA-256 (GitHub release digest, .sha256 file)
+# pass it and the download is rejected unless it matches
+function downloadFile($url, $file, $sha256) {
     $req = [System.Net.HttpWebRequest]::Create($url)
     $req.AllowAutoRedirect = $true
     $req.Timeout = 600000
     $req.ReadWriteTimeout = 600000
     $req.UserAgent = "Mozilla/5.0"
     $webRes = $req.GetResponse()
-    $expectedLen = $webRes.ContentLength
-    if ($expectedLen -gt 0) { Write-Message  -Message  "Expected size   : $([math]::Round($expectedLen / 1MB)) MB" -Type "INFO" }
-    $res = $webRes.GetResponseStream()
-    $fs  = [System.IO.FileStream]::new($file, 'Create')
-    $buf = [byte[]]::new(256KB)
-    $totalRead = [long]0
-    $lastPct   = -1
-    while (($c = $res.Read($buf, 0, $buf.Length)) -gt 0) {
-        $fs.Write($buf, 0, $c)
-        $totalRead += $c
-        if ($expectedLen -gt 0) {
-            $pct = [math]::Floor($totalRead * 100 / $expectedLen)
-            if ($pct -ne $lastPct -and $pct % 10 -eq 0) {
-                Write-Message  -Message  "Downloaded      : $pct% ($([math]::Round($totalRead / 1MB)) MB)" -Type "INFO"
-                $lastPct = $pct
+    try {
+        $expectedLen = $webRes.ContentLength
+        if ($expectedLen -gt 0) { Write-Message  -Message  "Expected size   : $([math]::Round($expectedLen / 1MB)) MB" -Type "INFO" }
+        $res = $webRes.GetResponseStream()
+        $fs  = [System.IO.FileStream]::new($file, 'Create')
+        try {
+            $buf = [byte[]]::new(256KB)
+            $totalRead = [long]0
+            $lastPct   = -1
+            while (($c = $res.Read($buf, 0, $buf.Length)) -gt 0) {
+                $fs.Write($buf, 0, $c)
+                $totalRead += $c
+                if ($expectedLen -gt 0) {
+                    $pct = [math]::Floor($totalRead * 100 / $expectedLen)
+                    if ($pct -ne $lastPct -and $pct % 10 -eq 0) {
+                        Write-Message  -Message  "Downloaded      : $pct% ($([math]::Round($totalRead / 1MB)) MB)" -Type "INFO"
+                        $lastPct = $pct
+                    }
+                }
             }
+            $fs.Flush()
+        }
+        finally {
+            $fs.Close(); $res.Close()
         }
     }
-    $fs.Flush(); $fs.Close(); $res.Close(); $webRes.Close()
+    finally {
+        $webRes.Close()
+    }
     $actualLen = (Get-Item $file).Length
     Write-Message  -Message  "Actual size     : $([math]::Round($actualLen / 1MB)) MB" -Type "INFO"
     if ($expectedLen -gt 0 -and $actualLen -ne $expectedLen) {
-        Write-Message  -Message  "Download INCOMPLETE: expected $expectedLen bytes, got $actualLen bytes" -Type "INFO"
+        Write-Message  -Message  "Download INCOMPLETE: expected $expectedLen bytes, got $actualLen bytes" -Type "ERROR"
         Remove-Item $file -Force -ErrorAction SilentlyContinue
         throw "Download verification failed for $file"
     }
+    if ($sha256) {
+        $actualSha256 = (Get-FileHash -Path $file -Algorithm SHA256).Hash
+        if ($actualSha256 -ne $sha256) {
+            Write-Message  -Message  "SHA-256 MISMATCH for $file : expected $sha256, got $actualSha256" -Type "ERROR"
+            Remove-Item $file -Force -ErrorAction SilentlyContinue
+            throw "SHA-256 verification failed for $file"
+        }
+        Write-Message  -Message  "SHA-256 verified: $actualSha256" -Type "INFO"
+    }
+    else {
+        Write-Message  -Message  "SHA-256 not checked (no published checksum for this download)" -Type "INFO"
+    }
+}
+
+############# Get-GitHubReleaseAsset
+# Finds a release asset on GitHub and returns its URL with the SHA-256 digest GitHub publishes for it
+function Get-GitHubReleaseAsset {
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [Parameter(Mandatory)][string]$Like,
+        [string]$Tag = "latest"
+    )
+    if ($Tag -eq "latest") { $uri = "https://api.github.com/repos/$Repo/releases/latest" }
+    else { $uri = "https://api.github.com/repos/$Repo/releases/tags/$Tag" }
+    $release = Invoke-RestMethod -Method GET -Uri $uri -Headers @{ "User-Agent" = "JAMBOREE" }
+    $asset = $release.assets | Where-Object { $_.name -like $Like } | Select-Object -First 1
+    if (-not $asset) {
+        throw "No asset matching '$Like' in $Repo release $($release.tag_name)"
+    }
+    $assetSha256 = $null
+    if ("$($asset.digest)" -match '^sha256:([0-9a-fA-F]{64})$') { $assetSha256 = $Matches[1] }
+    return [PSCustomObject]@{
+        Name   = $asset.name
+        Url    = $asset.browser_download_url
+        Sha256 = $assetSha256
+        Tag    = $release.tag_name
+    }
+}
+
+############# Get-SidecarSha256
+# Reads the SHA-256 a publisher posts next to a download as <url>.sha256 ($null if there is none)
+function Get-SidecarSha256($url) {
+    try {
+        $content = (Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing -TimeoutSec 30).Content
+        if ($content -is [byte[]]) { $content = [System.Text.Encoding]::ASCII.GetString($content) }
+        if ("$content" -match '\b([0-9a-fA-F]{64})\b') { return $Matches[1] }
+    }
+    catch {
+        Write-Message  -Message  "No .sha256 published for $url" -Type "WARNING"
+    }
+    return $null
 }
 
 ############# CHECK JAVA FOR NEO4J
@@ -667,7 +735,8 @@ Function CheckJavaNeo4j {
         try {
             Write-Message  -Message  "Downloading Java" -Type "INFO"
             # does not work for neo4j bloodhound wants java11 ... downloadFile "https://download.oracle.com/java/17/latest/jdk-17_windows-x64_bin.zip" "$VARCD\openjdk.zip"
-            downloadFile "https://download.java.net/java/GA/jdk11/9/GPL/openjdk-11.0.2_windows-x64_bin.zip" "$VARCD\jdk_neo4j.zip"
+            $jdkUrl = "https://download.java.net/java/GA/jdk11/9/GPL/openjdk-11.0.2_windows-x64_bin.zip"
+            downloadFile $jdkUrl "$VARCD\jdk_neo4j.zip" (Get-SidecarSha256 $jdkUrl)
 			Write-Message  -Message  "Extracting Java" -Type "INFO"
 			Add-Type -AssemblyName System.IO.Compression.FileSystem
             Add-Type -AssemblyName System.IO.Compression
@@ -692,7 +761,8 @@ Function CheckJava {
 Write-Message  -Message  "Checking for Java" -Type "INFO"
    if (-not(Test-Path -Path "$VARCD\jdk" )) {
             Write-Message  -Message  "Downloading Java" -Type "INFO"
-            downloadFile "https://download.java.net/java/GA/jdk24/1f9ff9062db4449d8ca828c504ffae90/36/GPL/openjdk-24_windows-x64_bin.zip" "$VARCD\jdk.zip"
+            $jdkUrl = "https://download.java.net/java/GA/jdk24/1f9ff9062db4449d8ca828c504ffae90/36/GPL/openjdk-24_windows-x64_bin.zip"
+            downloadFile $jdkUrl "$VARCD\jdk.zip" (Get-SidecarSha256 $jdkUrl)
             Write-Message  -Message  "Extracting Java" -Type "INFO"
 			Add-Type -AssemblyName System.IO.Compression.FileSystem
             Add-Type -AssemblyName System.IO.Compression
@@ -757,16 +827,16 @@ Write-Message  -Message  "Downloading Base APKS" -Type "INFO"
 New-Item -Path "$VARCD\APKS" -ItemType Directory  -ErrorAction SilentlyContinue |Out-Null
 
 Write-Message  -Message  "Downloading SAI Split Package Installer" -Type "INFO"
-$downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/Aefyr/SAI/releases/latest").assets | Where-Object name -like *.apk ).browser_download_url
-downloadFile "$downloadUri" "$VARCD\APKS\SAI.apk"
+$asset = Get-GitHubReleaseAsset -Repo "Aefyr/SAI" -Like "*.apk"
+downloadFile $asset.Url "$VARCD\APKS\SAI.apk" $asset.Sha256
 
 Write-Message  -Message  "Downloading Amaze File Manager" -Type "INFO"
-$downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/TeamAmaze/AmazeFileManager/releases/latest").assets | Where-Object name -like *.apk ).browser_download_url
-downloadFile "$downloadUri" "$VARCD\APKS\AmazeFileManager.apk"
+$asset = Get-GitHubReleaseAsset -Repo "TeamAmaze/AmazeFileManager" -Like "*.apk"
+downloadFile $asset.Url "$VARCD\APKS\AmazeFileManager.apk" $asset.Sha256
 
 Write-Message  -Message  "Downloading Duckduckgo" -Type "INFO"
-$downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/duckduckgo/Android/releases/latest").assets | Where-Object name -like *.apk ).browser_download_url
-downloadFile "$downloadUri" "$VARCD\APKS\duckduckgo.apk"
+$asset = Get-GitHubReleaseAsset -Repo "duckduckgo/Android" -Like "*.apk"
+downloadFile $asset.Url "$VARCD\APKS\duckduckgo.apk" $asset.Sha256
 
 Write-Message  -Message  "Downloading Gameguardian" -Type "INFO"
 downloadFile "https://gameguardian.net/forum/files/file/2-gameguardian/?do=download&r=50314&confirm=1&t=1" "$VARCD\APKS\gameguardian.apk"
@@ -775,12 +845,12 @@ Write-Message  -Message  "Downloading Lucky Patcher" -Type "INFO"
 downloadFile "https://chelpus.com/luckypatcher/LuckyPatcherInstaller.apk" "$VARCD\APKS\LP_Downloader.apk"
 
 Write-Message  -Message  "Downloading YASNAC" -Type "INFO"
-$downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/RikkaW/YASNAC/releases/latest").assets | Where-Object name -like *.apk ).browser_download_url
-downloadFile "$downloadUri" "$VARCD\APKS\yasnac.apk"
+$asset = Get-GitHubReleaseAsset -Repo "RikkaW/YASNAC" -Like "*.apk"
+downloadFile $asset.Url "$VARCD\APKS\yasnac.apk" $asset.Sha256
 
 Write-Message  -Message  "Downloading App Manager - Android package manager" -Type "INFO"
-$downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/MuntashirAkon/AppManager/releases/latest").assets | Where-Object name -like *.apk ).browser_download_url
-downloadFile "$downloadUri" "$VARCD\APKS\AppManager.apk"
+$asset = Get-GitHubReleaseAsset -Repo "MuntashirAkon/AppManager" -Like "*.apk"
+downloadFile $asset.Url "$VARCD\APKS\AppManager.apk" $asset.Sha256
 
 Write-Message  -Message  "Downloading AndroGoat.apk" -Type "INFO"
 downloadFile "https://github.com/satishpatnayak/MyTest/raw/master/AndroGoat.apk" "$VARCD\APKS\AndroGoat.apk"
@@ -860,9 +930,9 @@ Function AlwaysTrustUserCerts {
 Write-Message  -Message  "Checking for $VARCD\trustusercerts " -Type "INFO"
    if (-not(Test-Path -Path "$VARCD\trustusercerts" )) {
         try {
-            $downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/NVISOsecurity/MagiskTrustUserCerts/releases/latest").assets | Where-Object name -like *.zip ).browser_download_url
+            $asset = Get-GitHubReleaseAsset -Repo "NVISOsecurity/MagiskTrustUserCerts" -Like "*.zip"
             Write-Message  -Message  "Downloading Magisk Module AlwaysTrustUserCerts.zip" -Type "INFO"
-            Invoke-WebRequest -Uri $downloadUri -Out "$VARCD\AlwaysTrustUserCerts.zip"
+            downloadFile $asset.Url "$VARCD\AlwaysTrustUserCerts.zip" $asset.Sha256
             Write-Message  -Message  "Extracting AlwaysTrustUserCerts.zip" -Type "INFO"
             Expand-Archive -Path  "$VARCD\AlwaysTrustUserCerts.zip" -DestinationPath "$VARCD\trustusercerts" -Force
             }
@@ -887,64 +957,53 @@ Start-Process -FilePath "$VARCD\platform-tools\adb.exe" -ArgumentList  " shell `
 Function StartFrida {
 CheckPython
 CheckFrida
-   if (-not(Test-Path -Path "$VARCD\frida-server" )) {
-        try {
- 	 
-	 
-	
-	# Auto-download Frida Server for connected Android device
 
-    # Step 1: Get device ABI
-	$abiRaw = & "$VARCD\platform-tools\adb.exe" shell getprop ro.product.cpu.abi
-	$abi = "$abiRaw".Trim()
-	Write-Host "[*] Device ABI: $abi"
-    # Step 2: Map ABI to Frida architecture string
-    $archMap = @{
-        "arm64-v8a"  = "arm64"
-        "armeabi-v7a"= "arm"
-        "armeabi"    = "arm"
-        "x86_64"     = "x86_64"
-        "x86"        = "x86"
-    }
+# The frida-server on the device must be the same version as the frida client (the python package
+# CheckFrida pins) and built for the device's ABI. frida-server.version records both, so the server
+# is downloaded again when either changes, e.g. after switching between the x86 and x86_64 AVDs.
+if (-not(Test-Path -Path "$VARCD\platform-tools\adb.exe" )) {
+    Write-Message  -Message  "adb not found in $VARCD\platform-tools: start an AVD first" -Type "ERROR"
+    return
+}
+$abiRaw = & "$VARCD\platform-tools\adb.exe" shell getprop ro.product.cpu.abi 2>$null
+$abi = "$abiRaw".Trim()
+if (-not $abi) {
+    Write-Message  -Message  "No Android device answered adb: start an AVD first" -Type "ERROR"
+    return
+}
+$archMap = @{
+    "arm64-v8a"   = "arm64"
+    "armeabi-v7a" = "arm"
+    "armeabi"     = "arm"
+    "x86_64"      = "x86_64"
+    "x86"         = "x86"
+}
+if (-not $archMap.ContainsKey($abi)) {
+    Write-Message  -Message  "Unsupported ABI: $abi" -Type "ERROR"
+    return
+}
+$arch = $archMap[$abi]
 
-    if (-not $archMap.ContainsKey($abi)) {
-        Write-Error "Unsupported ABI: $abi"
-        return  # <-- CHANGED FROM 'exit 1'
-    }
+$fridaVersion = (& "$VARCD\python\tools\python.exe" -c "import frida; print(frida.__version__)" 2>$null | Out-String).Trim()
+if ($fridaVersion) {
+    $fridaTag = $fridaVersion
+}
+else {
+    $fridaTag = "latest"
+    Write-Message  -Message  "Could not read the frida client version, using the latest frida-server" -Type "WARNING"
+}
+$stampFile    = "$VARCD\frida-server.version"
+$currentStamp = (Get-Content -Path $stampFile -ErrorAction SilentlyContinue | Out-String).Trim()
+$upToDate = (Test-Path -Path "$VARCD\frida-server") -and (($currentStamp -eq "$fridaTag android-$arch") -or ($fridaTag -eq "latest" -and $currentStamp -like "* android-$arch"))
+Write-Message  -Message  "Device ABI: $abi, frida client: $fridaVersion, frida-server on disk: $currentStamp" -Type "INFO"
 
-    $arch = $archMap[$abi]
-    Write-Host "[*] Frida arch: $arch"
+if (-not $upToDate) {
+    try {
+        Write-Message  -Message  "Downloading frida-server $fridaTag for android-$arch" -Type "INFO"
+        $asset = Get-GitHubReleaseAsset -Repo "frida/frida" -Tag $fridaTag -Like "frida-server-*-android-$arch.xz"
+        downloadFile $asset.Url "$VARCD\frida-server-android_LATEST.xz" $asset.Sha256
+        Remove-Item -Path "$VARCD\frida-server" -Force -ErrorAction SilentlyContinue
 
-    # Step 3: Fetch latest release info from GitHub API
-    Write-Host "[*] Fetching latest Frida release info..."
-    $releaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/frida/frida/releases/latest" -Headers @{ "User-Agent" = "PowerShell" }
-    $version = $releaseInfo.tag_name
-    Write-Host "[*] Latest version: $version"
-
-    # Step 4: Find matching asset (frida-server for Android)
-    $assetName = "frida-server-$version-android-$arch.xz"
-    $asset = $releaseInfo.assets | Where-Object { $_.name -eq $assetName }
-
-    if (-not $asset) {
-        Write-Error "Could not find asset: $assetName"
-        Write-Host "Available assets:"
-        $releaseInfo.assets | ForEach-Object { Write-Host "  $($_.name)" }
-        return  # <-- CHANGED FROM 'exit 1'
-    }
-
-    # Step 5: Download
-    $downloadUrl = $asset.browser_download_url
-    $outputPath  = Join-Path $PWD $assetName
-    Write-Host "[*] Downloading $assetName ..."
-    #Invoke-WebRequest -Uri $downloadUrl -OutFile $outputPath	
-	downloadFile  "$downloadUrl" "$VARCD\frida-server-android_LATEST.xz"
-	
-    Write-Host "[+] Saved to: $VARCD\frida-server-android_LATEST.xz"
-	
-	
-	
-	
-	 
 Write-Message  -Message  "Extracting $VARCD\frida-server-android_LATEST.xz" -Type "INFO"
 # don't mess with spaces for these lines for python ...
 $PythonXZ = @'
@@ -957,22 +1016,22 @@ with xz.open('frida-server-android_LATEST.xz') as f:
 '@
 # don't mess with spaces for these lines for python ...
 
-            # write the extract script first, then run it and wait so frida-server exists before it is pushed
-            Set-Content -Path "$VARCD\frida-server-extract.py" -Value $PythonXZ -Encoding UTF8 -Force
-            Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD" -ArgumentList " `"$VARCD\frida-server-extract.py`" " -NoNewWindow -Wait
-            if (-not(Test-Path -Path "$VARCD\frida-server" )) {
-                Write-Message  -Message  "Issues extracting $VARCD\frida-server" -Type "ERROR"
-                return
-            }
-
-            }
-                catch {
-                    throw $_.Exception.Message
-            }
-            }
-        else {
-            Write-Message  -Message  "$VARCD\frida-server already exists" -Type "INFO"
-            }
+        # write the extract script first, then run it and wait so frida-server exists before it is pushed
+        Set-Content -Path "$VARCD\frida-server-extract.py" -Value $PythonXZ -Encoding UTF8 -Force
+        Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD" -ArgumentList " `"$VARCD\frida-server-extract.py`" " -NoNewWindow -Wait
+        if (-not(Test-Path -Path "$VARCD\frida-server" )) {
+            Write-Message  -Message  "Issues extracting $VARCD\frida-server" -Type "ERROR"
+            return
+        }
+        Set-Content -Path $stampFile -Value "$($asset.Tag) android-$arch" -Encoding Ascii
+    }
+    catch {
+        throw $_.Exception.Message
+    }
+}
+else {
+    Write-Message  -Message  "frida-server $currentStamp matches the frida client" -Type "INFO"
+}
 
 $varadb=CheckADB
 $env:ANDROID_SERIAL=$varadb
@@ -1488,8 +1547,8 @@ Function BloodhoundRun {
         try {
             Write-Message  -Message  "Downloading BloodHound" -Type "INFO"
 			#downloadFile "https://github.com/BloodHoundAD/BloodHound/releases/download/4.2.0/BloodHound-win32-x64.zip" "$VARCD\BloodHound-win32-x64.zip"
-			$downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/BloodHoundAD/BloodHound/releases/latest").assets | Where-Object name -like BloodHound-win32-x64*.zip ).browser_download_url
-			downloadFile  $downloadUri "$VARCD\BloodHound-win32-x64.zip"
+			$asset = Get-GitHubReleaseAsset -Repo "BloodHoundAD/BloodHound" -Like "BloodHound-win32-x64*.zip"
+			downloadFile $asset.Url "$VARCD\BloodHound-win32-x64.zip" $asset.Sha256
 			Write-Message  -Message  "Extracting BloodHound" -Type "INFO"
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             Add-Type -AssemblyName System.IO.Compression
@@ -1514,8 +1573,8 @@ Function CheckGit {
         try {
             Write-Message  -Message  "Downloading Git" -Type "INFO"
 
-            $downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/git-for-windows/git/releases/latest").assets | Where-Object name -like *PortableGit*64*.exe ).browser_download_url | select -first 1
-            downloadFile "$downloadUri" "$VARCD\git7zsfx.exe"
+            $asset = Get-GitHubReleaseAsset -Repo "git-for-windows/git" -Like "*PortableGit*64*.exe"
+            downloadFile $asset.Url "$VARCD\git7zsfx.exe" $asset.Sha256
             # https://superuser.com/questions/1104567/how-can-i-find-out-the-command-line-options-for-git-bash-exe
             # file:///C:/Users/Administrator/SDUI/git/mingw64/share/doc/git-doc/git-bash.html#GIT-WRAPPER
             Start-Process -FilePath "$VARCD\git7zsfx.exe" -WorkingDirectory "$VARCD\" -ArgumentList " -o`"$VARCD\PortableGit`" -y " -wait -NoNewWindow
@@ -1623,9 +1682,9 @@ Write-Message  -Message  "Checking for Arduino" -Type "INFO"
         try {
 
             #Arduino stuff
-            $downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/arduino/arduino-ide/releases/latest").assets | Where-Object name -like *Windows_64bit.zip ).browser_download_url
+            $asset = Get-GitHubReleaseAsset -Repo "arduino/arduino-ide" -Like "*Windows_64bit.zip"
             Write-Message  -Message  "Downloading Arduino.zip" -Type "INFO"
-            downloadFile "$downloadUri" "$VARCD\Arduino.zip" 
+            downloadFile $asset.Url "$VARCD\Arduino.zip" $asset.Sha256
             Write-Message  -Message  "Extracting Arduino.zip" -Type "INFO"
             Add-Type -AssemblyName System.IO.Compression.FileSystem
 			Add-Type -AssemblyName System.IO.Compression
@@ -1633,9 +1692,9 @@ Write-Message  -Message  "Checking for Arduino" -Type "INFO"
 			
             # Digistump drivers 
             Write-Message  -Message  "Download/Installing Digistump Drivers ( ##### ADMIN REQUIRED ##### ) " -Type "WARNING"
-            $downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/digistump/DigistumpArduino/releases/latest").assets | Where-Object name -like *Digistump.Drivers.zip ).browser_download_url
+            $asset = Get-GitHubReleaseAsset -Repo "digistump/DigistumpArduino" -Like "*Digistump.Drivers.zip"
             Write-Message  -Message  "Downloading Digistump.Drivers.zip" -Type "INFO"
-            downloadFile "$downloadUri" "$VARCD\Digistump.Drivers.zip" 
+            downloadFile $asset.Url "$VARCD\Digistump.Drivers.zip" $asset.Sha256
             Write-Message  -Message  "Extracting Digistump.Drivers.zip" -Type "INFO"
             Expand-Archive -Path  "$VARCD\Digistump.Drivers.zip" -DestinationPath "$VARCD\" -Force
 
@@ -1765,8 +1824,8 @@ if (-not(Test-Path -Path "$VARCD\ytdlp" )) {
     New-Item -Path "$VARCD\ytdlp" -ItemType Directory  -ErrorAction SilentlyContinue |Out-Null
 
     Write-Message  -Message  "Downloading Latest yt-dlp" -Type "INFO"
-    $downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest").assets | Where-Object name -like yt-dlp.exe ).browser_download_url
-    downloadFile "$downloadUri" "$VARCD\ytdlp\yt-dlp.exe"
+    $asset = Get-GitHubReleaseAsset -Repo "yt-dlp/yt-dlp" -Like "yt-dlp.exe"
+    downloadFile $asset.Url "$VARCD\ytdlp\yt-dlp.exe" $asset.Sha256
     Copy-Item "$VARCD\ytdlp\yt-dlp.exe" "$USERPROFILE_BACKUP\AppData\Local\Microsoft\WindowsApps\yt-dlp.exe" -ErrorAction SilentlyContinue 
     Write-Message  -Message  "Downloading Latest ffmpeg-master-latest-win64-gpl-shared.zip" -Type "INFO"
     downloadFile "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip" "$VARCD\ytdlp\ffmpeg-master-latest-win64-gpl-shared.zip"
@@ -2076,8 +2135,8 @@ function EXECheckOllama{
 		Stop-process -name "ollama app" -Force -ErrorAction SilentlyContinue |Out-Null
 		
 		Write-Message "Downloading Latetst binary from github" -Type "INFO"
-		$downloadUri = ((Invoke-RestMethod -Method GET -Uri "https://api.github.com/repos/ollama/ollama/releases/latest").assets | Where-Object name -like ollama-windows-amd64.zip ).browser_download_url
-		downloadFile  $downloadUri "$VARCD\ollama-windows-amd64.zip"
+		$asset = Get-GitHubReleaseAsset -Repo "ollama/ollama" -Like "ollama-windows-amd64.zip"
+		downloadFile $asset.Url "$VARCD\ollama-windows-amd64.zip" $asset.Sha256
 		Write-Message  -Message  "Extracting ollama-windows-amd64.zip" -Type "INFO"
 		Add-Type -AssemblyName System.IO.Compression.FileSystem
 		Add-Type -AssemblyName System.IO.Compression
@@ -2514,24 +2573,106 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 }
 
+############# JamboreeDoctor
+# Read-only self-check: what is installed, which versions are in use, and what does not line up
+# (with the button that fixes it). Headless: JAMBOREE.ps1 -Headless 1 -Command JamboreeDoctor
+Function JamboreeDoctor {
+    $script:doctorFail = 0
+    $script:doctorMissing = 0
+    function Report-Check([string]$Status, [string]$What, [string]$Fix) {
+        switch ($Status) {
+            "OK"      { Write-Message -Type "INFO"    -Message "[  OK  ] $What" }
+            "MISSING" { $script:doctorMissing++; Write-Message -Type "WARNING" -Message "[ MISS ] $What -> $Fix" }
+            default   { $script:doctorFail++;    Write-Message -Type "ERROR"   -Message "[ FAIL ] $What -> $Fix" }
+        }
+    }
+
+    Write-Message -Type "INFO" -Message "JAMBOREE doctor: $Global:VerNum in $VARCD"
+    if ($VARCD.Length -le 100) { Report-Check "OK" "Path length $($VARCD.Length)" }
+    else { Report-Check "FAIL" "Path length $($VARCD.Length) (over 100)" "move JAMBOREE to a short folder such as C:\JAMBOREE" }
+
+    $java = "$VARCD\jdk\bin\java.exe"
+    if (Test-Path -Path $java) { Report-Check "OK" "Java: $(& $java -version 2>&1 | ForEach-Object { "$_" } | Select-Object -First 1)" }
+    else { Report-Check "MISSING" "Java ($VARCD\jdk)" "click BurpSuite Community" }
+
+    $py = "$VARCD\python\tools\python.exe"
+    $fridaVersion = $null
+    if (Test-Path -Path $py) {
+        Report-Check "OK" "$(& $py --version 2>&1 | ForEach-Object { "$_" } | Select-Object -First 1) ($py)"
+        $fridaVersion = (& $py -c "import frida; print(frida.__version__)" 2>$null | Out-String).Trim()
+        if ($fridaVersion) { Report-Check "OK" "frida client $fridaVersion" }
+        else { Report-Check "MISSING" "frida client (python package)" "click Start Frida-Server" }
+        if (Test-Path -Path "$VARCD\python\tools\Scripts\objection.exe") { Report-Check "OK" "objection" }
+        else { Report-Check "MISSING" "objection" "click Start Frida-Server" }
+    }
+    else { Report-Check "MISSING" "Python ($VARCD\python)" "click Start Frida-Server or Shell" }
+
+    $stamp = (Get-Content -Path "$VARCD\frida-server.version" -ErrorAction SilentlyContinue | Out-String).Trim()
+    if (-not (Test-Path -Path "$VARCD\frida-server")) { Report-Check "MISSING" "frida-server" "click Start Frida-Server" }
+    elseif (-not $stamp) { Report-Check "FAIL" "frida-server version unknown (downloaded by an older JAMBOREE)" "click Start Frida-Server to get the one matching the frida client" }
+    elseif ($fridaVersion -and -not $stamp.StartsWith("$fridaVersion ")) { Report-Check "FAIL" "frida-server $stamp does not match frida client $fridaVersion" "click Start Frida-Server" }
+    else { Report-Check "OK" "frida-server $stamp" }
+
+    if (Test-Path -Path "$VARCD\emulator\emulator.exe") {
+        $avdImage = (Get-Content -Path "$VARCD\avd\pixel_2.avd\config.ini" -ErrorAction SilentlyContinue | Select-String -Pattern '^image\.sysdir\.1\s*=\s*(.*)$' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -First 1)
+        if ($avdImage) { Report-Check "OK" "AVD pixel_2: $avdImage" }
+        else { Report-Check "FAIL" "Emulator installed but AVD pixel_2 not found" "click X86 AVD or X86_64 AVD" }
+    }
+    else { Report-Check "MISSING" "Android emulator" "click X86 AVD or X86_64 AVD" }
+
+    $adb = "$VARCD\platform-tools\adb.exe"
+    if (Test-Path -Path $adb) {
+        $adbList = @(& $adb devices 2>$null | Select-Object -Skip 1 | Where-Object { $_ -match '\S' })
+        $online = @($adbList | Where-Object { $_ -match '\sdevice$' } | ForEach-Object { ($_ -split '\s+')[0] })
+        if (@($adbList | Where-Object { $_ -match '\sunauthorized$' }).Count -gt 0) {
+            Report-Check "FAIL" "A device is unauthorized for adb" "click AVD -wipe-data (Fix unauthorized adb)"
+        }
+        if ($online.Count -gt 1) {
+            Report-Check "FAIL" "$($online.Count) devices online ($($online -join ', '))" "close the extra emulators/devices"
+        }
+        elseif ($online.Count -eq 1) {
+            $serial = $online[0]
+            $abi = "$(& $adb -s $serial shell getprop ro.product.cpu.abi 2>$null)".Trim()
+            $sdk = "$(& $adb -s $serial shell getprop ro.build.version.sdk 2>$null)".Trim()
+            Report-Check "OK" "Device $serial : $abi, API $sdk"
+            if ("$(& $adb -s $serial shell su -c id 2>$null)" -match 'uid=0') { Report-Check "OK" "Root (su) works" }
+            else { Report-Check "FAIL" "su does not give root" "click RootAVD/Install Magisk, then patch in the Magisk app" }
+            $archMap = @{ "arm64-v8a" = "arm64"; "armeabi-v7a" = "arm"; "armeabi" = "arm"; "x86_64" = "x86_64"; "x86" = "x86" }
+            if ($stamp -and $archMap.ContainsKey($abi) -and -not $stamp.EndsWith(" android-$($archMap[$abi])")) {
+                Report-Check "FAIL" "frida-server $stamp is not built for this device ($abi)" "click Start Frida-Server"
+            }
+        }
+        else { Report-Check "MISSING" "No Android device online" "click X86 AVD or X86_64 AVD" }
+    }
+    else { Report-Check "MISSING" "adb ($VARCD\platform-tools)" "click X86 AVD or X86_64 AVD" }
+
+    if (Test-Path -Path "$VARCD\burpsuite_community.jar") { Report-Check "OK" "Burp Suite Community" }
+    else { Report-Check "MISSING" "Burp Suite Community" "click BurpSuite Community" }
+    if (Test-Path -Path "$VARCD\BURP.der") { Report-Check "OK" "Burp CA certificate ($VARCD\BURP.der)" }
+    else { Report-Check "MISSING" "Burp CA certificate" "start Burp so JAMBOREE can pull its certificate" }
+
+    if ($script:doctorFail -eq 0) { Write-Message -Type "INFO" -Message "Doctor: no problems found ($script:doctorMissing not installed)" }
+    else { Write-Message -Type "ERROR" -Message "Doctor: $script:doctorFail problem(s), $script:doctorMissing not installed" }
+}
+
 ######################################################################################################################### FUNCTIONS END
 CheckVer
 Test-PathLength
 
 ############# Single Command Mode - if $Command is provided, search functions or execute file
 if ($Command) {
-    # Get all function names defined in this script (exclude built-in/alias)
-    $allFuncs = (Get-ChildItem Function:\).Name | Sort-Object
-    
-    # Case-insensitive match against function names
-    $matchedFuncs = $allFuncs | Where-Object { $_ -like "*$Command*" }
-    
-    if ($matchedFuncs) {
-        Write-Message -Type "INFO" -Message "Found $($matchedFuncs.Count) matching function(s): $($matchedFuncs -join ', ')"
-        foreach ($fn in $matchedFuncs) {
-            Write-Message -Type "INFO" -Message "Executing: $fn"
-            & $fn
-        }
+    # Function names defined by this script (exclude PowerShell's built-in functions)
+    $allFuncs = (Get-ChildItem Function:\).Name | Where-Object { $Global:BuiltinFunctionNames -notcontains $_ } | Sort-Object
+
+    # An exact (case-insensitive) name wins; otherwise a substring is accepted only if it names one function
+    $matchedFuncs = @($allFuncs | Where-Object { $_ -eq $Command })
+    if ($matchedFuncs.Count -eq 0) { $matchedFuncs = @($allFuncs | Where-Object { $_ -like "*$Command*" }) }
+
+    if ($matchedFuncs.Count -eq 1) {
+        Write-Message -Type "INFO" -Message "Executing: $($matchedFuncs[0])"
+        & $matchedFuncs[0]
+    } elseif ($matchedFuncs.Count -gt 1) {
+        Write-Message -Type "ERROR" -Message "'$Command' matches $($matchedFuncs.Count) functions, run one by its full name: $($matchedFuncs -join ', ')"
     } else {
         # Try to find and execute as a file (.bat, .ps1, .exe)
         $extensions = @('.bat', '.ps1', '.exe')
@@ -2563,6 +2704,11 @@ if ($Command) {
             Write-Message -Type "INFO" -Message "Available functions: $($allFuncs -join ', ')"
         }
     }
+}
+
+if ($Headless) {
+    Write-Message -Type "INFO" -Message "Headless: not opening the GUI"
+    return
 }
 
 ############# Build Buttons
@@ -2609,6 +2755,7 @@ $ButtonsCol2 = @(
     @{Text="Volatility 3"; Action={CheckVolatility3}},
     @{Text="Clear netsh portproxy rules"; Action={WipeForwardRules}},
     @{Text="Clear Log"; Action={$Global:OutputBox.Clear()}},
+    @{Text="JAMBOREE Doctor (self-check)"; Action={JamboreeDoctor}},
     @{Text="Update JAMBOREE"; Action={UpdateJAMBO}}
 )
 

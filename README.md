@@ -79,6 +79,14 @@ Quick start
 * Temporarily resets your windows $PATH environment variable to fix any issues with existing python/java installation
 * Build a working Python environment in seconds using a tiny 16 meg nuget.org Python binary and portable PortableGit. Our solution doesn't require a package manager like Anaconda.
 
+### How it checks itself:
+
+* **Verified downloads.** When the publisher gives a SHA-256, the download must match it or it is deleted. That covers GitHub release assets (Frida, PortableGit, BloodHound, the base APKs, ...), using the digests GitHub publishes, and the OpenJDK zips, using their `.sha256` files. Downloads with no published checksum are still checked for size.
+* **Frida client and server always match.** `Start Frida-Server` downloads the frida-server release with the same version as the installed frida Python package, built for the connected device's ABI. It records both in `frida-server.version` and downloads again when either changes (for example after switching between the X86 and X86_64 AVDs).
+* **JAMBOREE Doctor.** A read-only self-check button that lists what is installed, which versions are in use, and anything that doesn't line up, with the button that fixes it.
+* **Headless commands.** `JAMBOREE.ps1 -Headless 1 -Command JamboreeDoctor` runs one function with no GUI. `-Command` runs an exact function name, or a partial name that matches only one function.
+* **Automated checks.** `.github/workflows/check.yml` parses `JAMBOREE.ps1` on Windows PowerShell 5.1 on every push and fails if any button runs a function that doesn't exist. Run the same check locally with `powershell -ExecutionPolicy Bypass -File .github\scripts\Check-Jamboree.ps1`.
+
 I would like to make it even easier to use but I don't want to spend more time developing it if nobody is going to use it! Please let me know if you like it and open bugs/suggestions/feature request etc! you can contact me at https://rmccurdy.com !
 
 
