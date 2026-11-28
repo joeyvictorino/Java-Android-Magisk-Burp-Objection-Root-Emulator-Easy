@@ -169,7 +169,7 @@ Write-Message  -Message  "Setting JAVA ENV Paths $VARCD" -Type "INFO"
 $env:JAVA_HOME = "$VARCD\jdk"
 
 Write-Message  -Message  "Resetting Path variables to not use local python,java,node,adb,git ..." -Type "WARNING"
-$env:Path = "$env:SystemRoot\system32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0\;$VARCD\PG\bin;$VARCD\platform-tools\;$VARCD\rootAVD-master;$VARCD\python\tools\Scripts;$VARCD\python\tools\Lib\venv\scripts\;$VARCD\python\tools;python\tools\Lib\site-packages;$VARCD\PortableGit\cmd;$VARCD\jdk\bin;$VARCD\nodeRMS;$VARCD\node;$VARCD\w64devkit\bin;C:\Program Files\PowerShell\7\;$VARCD\AppData\Local\Kiro-Cli\"
+$env:Path = "$env:SystemRoot\system32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0\;$VARCD\PG\bin;$VARCD\platform-tools\;$VARCD\rootAVD-master;$VARCD\python\tools\Scripts;$VARCD\python\tools\Lib\venv\scripts\;$VARCD\python\tools;$VARCD\python\tools\Lib\site-packages;$VARCD\PortableGit\cmd;$VARCD\jdk\bin;$VARCD\nodeRMS;$VARCD\node;$VARCD\w64devkit\bin;C:\Program Files\PowerShell\7\;$VARCD\AppData\Local\Kiro-Cli\"
 
 
 # python
@@ -237,7 +237,7 @@ Function CheckAdmin {
 				Start-Process powershell.exe "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" " -WorkingDirectory "$VARCD" -Verb RunAs
     				exit
 			}
-			Elseif ($pause = '2') {
+			Elseif ($pause -eq '2') {
 				Write-Message  -Message  "Not running as admin" -Type "ERROR"
     				Start-Sleep -Seconds 5
     				exit
@@ -607,6 +607,24 @@ start-sleep -Seconds 5
 
 }
 
+############# StartObjection
+Function StartObjection {
+CheckFrida
+StartFrida
+
+Write-Message  -Message  "Listing packages select package to run Objection on:" -Type "INFO"
+Start-Process -FilePath "$VARCD\platform-tools\adb.exe" -ArgumentList  " shell `"su -c pm list packages  `" "  -NoNewWindow -Wait -RedirectStandardOutput "$VARCD\RedirectStandardOutput.txt"
+
+$PackageName = (Get-Content -Path "$VARCD\RedirectStandardOutput.txt") -replace 'package:',''    | Out-GridView -Title "Select Package to Run Objection" -OutputMode Single
+if (-not $PackageName) {
+	Write-Message  -Message  "No package selected" -Type "WARNING"
+	return
+}
+
+Write-Message  -Message  "Starting Objection (spawning $PackageName)" -Type "INFO"
+Start-Process -FilePath "$VARCD\python\tools\Scripts\objection.exe" -WorkingDirectory "$VARCD\python\tools\Scripts" -ArgumentList " --name $PackageName --spawn start " -NoNewWindow
+}
+
 ############# downloadFile
 function downloadFile($url, $file) {
     $req = [System.Net.HttpWebRequest]::Create($url)
@@ -921,13 +939,13 @@ CheckFrida
     #Invoke-WebRequest -Uri $downloadUrl -OutFile $outputPath	
 	downloadFile  "$downloadUrl" "$VARCD\frida-server-android_LATEST.xz"
 	
-    Write-Host "[+] Saved to: $outputPath"
+    Write-Host "[+] Saved to: $VARCD\frida-server-android_LATEST.xz"
 	
 	
 	
 	
 	 
-Write-Message  -Message  "Extracting $downloadUri" -Type "INFO"
+Write-Message  -Message  "Extracting $VARCD\frida-server-android_LATEST.xz" -Type "INFO"
 # don't mess with spaces for these lines for python ...
 $PythonXZ = @'
 import xz
@@ -939,10 +957,13 @@ with xz.open('frida-server-android_LATEST.xz') as f:
 '@
 # don't mess with spaces for these lines for python ...
 
-            Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD" -ArgumentList " `"$VARCD\frida-server-extract.py`" " -NoNewWindow 
-            $PythonXZ | Out-File -FilePath frida-server-extract.py
-            # change endoding from Windows-125R2 to UTF-8
-            Set-Content -Path "$VARCD\frida-server-extract.py" -Value $PythonXZ -Encoding UTF8 -PassThru -Force
+            # write the extract script first, then run it and wait so frida-server exists before it is pushed
+            Set-Content -Path "$VARCD\frida-server-extract.py" -Value $PythonXZ -Encoding UTF8 -Force
+            Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD" -ArgumentList " `"$VARCD\frida-server-extract.py`" " -NoNewWindow -Wait
+            if (-not(Test-Path -Path "$VARCD\frida-server" )) {
+                Write-Message  -Message  "Issues extracting $VARCD\frida-server" -Type "ERROR"
+                return
+            }
 
             }
                 catch {
@@ -950,7 +971,7 @@ with xz.open('frida-server-android_LATEST.xz') as f:
             }
             }
         else {
-            Write-Message  -Message  "Issues extracting $VARCD\frida-server" -Type "WARNING"
+            Write-Message  -Message  "$VARCD\frida-server already exists" -Type "INFO"
             }
 
 $varadb=CheckADB
@@ -988,7 +1009,7 @@ Function AVDPoweroff {
 		Start-Process -FilePath "$VARCD\platform-tools\adb.exe" -ArgumentList  " shell -t  `"reboot -p`"" -Wait -NoNewWindow
 		KillADB
 	}
-	Elseif ($pause = '2') {
+	Elseif ($pause -eq '2') {
 		Write-Message  -Message  "Not rebooting..." -Type "INFO"
 		return
 	}
@@ -1029,7 +1050,7 @@ Function AVDWipeData {
 		Write-Message  -Message  "Wiping data you will need to rerun Magisk and push cert" -Type "INFO"
 		Start-Process -FilePath "$VARCD\emulator\emulator.exe" -ArgumentList  " -avd pixel_2 -writable-system -wipe-data" -NoNewWindow
 	}
-	Elseif ($pause = '2') {
+	Elseif ($pause -eq '2') {
 		Write-Message  -Message  "Not wiping data..." -Type "INFO"
 		return
 	}
@@ -1129,7 +1150,7 @@ Function StartBurpSocks {
     CheckBurp
 	Write-Message  -Message  "Setting $env:USERPROFILE back to $USERPROFILE_BACKUP to fix open dialog for Burp Suite" -Type "INFO"
 	$env:USERPROFILE="$USERPROFILE_BACKUP"
-	Start-Process -FilePath "$VARCD\jdk\bin\javaw.exe" -WorkingDirectory "$VARCD\jdk\"  -ArgumentList " -Xms4000m -Xmx4000m   -jar `"$VARCD\burpsuite_community.jar`"  --use-defaults  --disable-auto-update --user-config-file=`"$VARCD\AppData\Roaming\BurpSuite\BurpConfigProxy.json` && " 
+	Start-Process -FilePath "$VARCD\jdk\bin\javaw.exe" -WorkingDirectory "$VARCD\jdk\"  -ArgumentList " -Xms4000m -Xmx4000m   -jar `"$VARCD\burpsuite_community.jar`"  --use-defaults  --disable-auto-update --user-config-file=`"$VARCD\AppData\Roaming\BurpSuite\BurpConfigProxy.json`" && "
 	Write-Message  -Message  "Waiting for Burp Suite to download cert" -Type "INFO"
 	Retry{PullCert "Error PullCert"} # -maxAttempts 10
 }
@@ -1753,7 +1774,7 @@ if (-not(Test-Path -Path "$VARCD\ytdlp" )) {
 	Add-Type -AssemblyName System.IO.Compression
     [System.IO.Compression.ZipFile]::ExtractToDirectory("$VARCD\ytdlp\ffmpeg-master-latest-win64-gpl-shared.zip", "$VARCD\ytdlp")
 
-    $env:Path = "$env:Path;$VARCD\C:\ROBERT\ytdlp\ffmpeg-master-latest-win64-gpl-shared\bin"
+    $env:Path = "$env:Path;$VARCD\ytdlp\ffmpeg-master-latest-win64-gpl-shared\bin"
 
     Remove-Item -Path "$VARCD\ytdlp\ffmpeg-master-latest-win64-gpl-shared.zip" -Force -ErrorAction SilentlyContinue |Out-Null
 
@@ -1834,7 +1855,7 @@ WSLEnableUpdate
 				if ($pause -eq '6') {
 				return
 				}
-				Elseif ($pause = '7') {
+				Elseif ($pause -eq '7') {
 				Write-Message  -Message  "You will need to create a base image $wslImage for JAMBOREE!" -Type "ERROR"
 				Start-Sleep 10
 				[Environment]::Exit(1)
