@@ -24,16 +24,32 @@ Write-Host "OK: $file parses with no errors (system code page: $([System.Text.En
 
 # 1b. Windows PowerShell 5.1 reads a .ps1 without a byte-order mark in the PC's ANSI code page. On a
 #     Western-locale PC that is Windows-1252, where UTF-8 punctuation such as an em dash ends in byte
-#     0x94, which decodes to a curly quote that PowerShell treats as the end of a string.
+#     0x94, which decodes to a curly quote that PowerShell treats as the end of a string. The script can
+#     still parse, but as different code, so compare the tokens of both readings, not just the errors.
+$utf8Tokens = $null
+$utf8Errors = $null
+$cp1252Tokens = $null
 $cp1252Errors = $null
-[System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::GetEncoding(1252)), [ref]$null, [ref]$cp1252Errors) | Out-Null
+[System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText($Path, [System.Text.UTF8Encoding]::new($false)), [ref]$utf8Tokens, [ref]$utf8Errors) | Out-Null
+[System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::GetEncoding(1252)), [ref]$cp1252Tokens, [ref]$cp1252Errors) | Out-Null
 if ($cp1252Errors.Count -gt 0) {
     foreach ($e in $cp1252Errors) {
         Write-Host "::error file=$file,line=$($e.Extent.StartLineNumber)::When read as Windows-1252: $($e.Message)"
     }
     exit 1
 }
-Write-Host "OK: $file also parses when read as Windows-1252 (how Windows PowerShell 5.1 reads it on a Western-locale PC)"
+$tokenCount = [Math]::Min($utf8Tokens.Count, $cp1252Tokens.Count)
+for ($i = 0; $i -lt $tokenCount; $i++) {
+    if ($utf8Tokens[$i].Kind -ne $cp1252Tokens[$i].Kind) {
+        Write-Host "::error file=$file,line=$($utf8Tokens[$i].Extent.StartLineNumber)::Read as Windows-1252 (how Windows PowerShell 5.1 reads a .ps1 without a BOM) this line is different code: a non-ASCII character changes where a string ends ($($utf8Tokens[$i].Kind) vs $($cp1252Tokens[$i].Kind))"
+        exit 1
+    }
+}
+if ($utf8Tokens.Count -ne $cp1252Tokens.Count) {
+    Write-Host "::error file=$file::Read as Windows-1252 the script has $($cp1252Tokens.Count) tokens instead of $($utf8Tokens.Count)"
+    exit 1
+}
+Write-Host "OK: $file reads as the same code in UTF-8 and Windows-1252 ($($utf8Tokens.Count) tokens)"
 
 $defined = @{}
 $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |

@@ -26,7 +26,7 @@ captured traffic or private APKs. For security problems, see [SECURITY.md](SECUR
   powershell -ExecutionPolicy Bypass -File .github\scripts\Check-Jamboree.ps1
   ```
 
-  It fails if `JAMBOREE.ps1` doesn't parse, doesn't parse when read as Windows-1252 (so avoid characters
+  It fails if `JAMBOREE.ps1` doesn't parse, reads as different code when read as Windows-1252 (so avoid characters
   such as em dashes and emoji in strings), or if a button runs a function that doesn't exist.
 - Click the buttons you changed on a real Windows machine and say so in the pull request.
 
