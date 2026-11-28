@@ -10,8 +10,17 @@ permissions:
 jobs:
   jamboree:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - name: Static checks for JAMBOREE.ps1 (Windows PowerShell 5.1)
         shell: powershell
         run: .\.github\scripts\Check-Jamboree.ps1
+      - name: Run the download, update, cooldown and -Command code
+        shell: powershell
+        timeout-minutes: 10
+        run: .\.github\scripts\Test-Jamboree.ps1
+      - name: Headless smoke test (JAMBOREE.ps1 -Headless 1 -Command JamboreeDoctor)
+        shell: powershell
+        timeout-minutes: 5
+        run: .\.github\scripts\Test-Headless.ps1

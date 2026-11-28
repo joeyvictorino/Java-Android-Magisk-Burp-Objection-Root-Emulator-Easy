@@ -14,7 +14,8 @@ if ($Headless) { $Global:NOGUI = '1' }
 # To reach them from other machines on purpose, set JAMBOREE_BIND_HOST=0.0.0.0 before starting JAMBOREE.
 $Global:BindHost = if ($env:JAMBOREE_BIND_HOST) { $env:JAMBOREE_BIND_HOST } else { "127.0.0.1" }
 # Where Update JAMBOREE and the version check download the script. Set JAMBOREE_UPDATE_URL to use a mirror.
-$Global:UpdateUrl = if ($env:JAMBOREE_UPDATE_URL) { $env:JAMBOREE_UPDATE_URL } else { "https://github.com/freeload101/Java-Android-Magisk-Burp-Objection-Root-Emulator-Easy/raw/refs/heads/main/JAMBOREE.ps1" }
+$Global:DefaultUpdateUrl = "https://github.com/freeload101/Java-Android-Magisk-Burp-Objection-Root-Emulator-Easy/raw/refs/heads/main/JAMBOREE.ps1"
+$Global:UpdateUrl = if ($env:JAMBOREE_UPDATE_URL) { $env:JAMBOREE_UPDATE_URL } else { $Global:DefaultUpdateUrl }
 
 # function for messages
 #$ErrorActionPreference="Continue"
@@ -485,7 +486,7 @@ Function CheckNode {
             [System.IO.Compression.ZipFile]::ExtractToDirectory("$VARCD\node.zip", "$VARCD")
 			Get-ChildItem "$VARCD\node-*"  | Rename-Item -NewName "node"
 			Write-Message  -Message  "Updating npm" -Type "INFO"
-			Start-Process -FilePath "$VARCD\node\npm.cmd" -WorkingDirectory "$VARCD\node" -ArgumentList " install -g npm " -wait -NoNewWindow
+			Start-Process -FilePath "$VARCD\node\npm.cmd" -WorkingDirectory "$VARCD\node" -ArgumentList " install -g$(Get-NpmCooldownArgs) npm " -wait -NoNewWindow
 			}
                 catch {
                     throw $_.Exception.Message
@@ -512,7 +513,7 @@ Write-Message  -Message  "Checking for node 22.9.0" -Type "WARNING"
             [System.IO.Compression.ZipFile]::ExtractToDirectory("$VARCD\node.zip", "$VARCD")
 			Get-ChildItem "$VARCD\node-*"  | Rename-Item -NewName "nodeRMS"
 			Write-Message  -Message  "Updating npm" -Type "INFO"
-			Start-Process -FilePath "$VARCD\nodeRMS\npm.cmd" -WorkingDirectory "$VARCD\nodeRMS" -ArgumentList " install -g npm " -wait -NoNewWindow
+			Start-Process -FilePath "$VARCD\nodeRMS\npm.cmd" -WorkingDirectory "$VARCD\nodeRMS" -ArgumentList " install -g$(Get-NpmCooldownArgs) npm " -wait -NoNewWindow
 			}
                 catch {
                     throw $_.Exception.Message
@@ -530,7 +531,7 @@ Function StartRMS {
 	
 	if (-not(Test-Path -Path "$VARCD\nodeRMS\rms.cmd" )) {
 	try {
-		Start-Process -FilePath "$VARCD\nodeRMS\npm.cmd" -WorkingDirectory "$VARCD\nodeRMS" -ArgumentList " install -g rms-runtime-mobile-security " -wait -NoNewWindow
+		Start-Process -FilePath "$VARCD\nodeRMS\npm.cmd" -WorkingDirectory "$VARCD\nodeRMS" -ArgumentList " install -g$(Get-NpmCooldownArgs) rms-runtime-mobile-security " -wait -NoNewWindow
 		}
 			catch {
 				throw $_.Exception.Message
@@ -735,6 +736,88 @@ function Get-SidecarSha256($url) {
     return $null
 }
 
+############# Release cooldown (pip and npm)
+# A new release of a package is the riskiest one: compromised packages are usually found and pulled within
+# days. pip and npm installs skip releases newer than JAMBOREE_MIN_RELEASE_AGE_DAYS (default 3, 0 = off).
+Function Get-MinReleaseAgeDays {
+    if ("$env:JAMBOREE_MIN_RELEASE_AGE_DAYS" -match '^\d+$') { return [int]$env:JAMBOREE_MIN_RELEASE_AGE_DAYS }
+    return 3
+}
+
+# pip option for the cooldown ("" when it is off, or this pip is too old to have --uploaded-prior-to)
+Function Get-PipCooldownArgs {
+    param([string]$PythonExe = "$VARCD\python\tools\python.exe")
+    $days = Get-MinReleaseAgeDays
+    if ($days -le 0) { return "" }
+    if (-not (Test-Path -Path $PythonExe)) { return "" }
+    $pipHelp = & $PythonExe -m pip install --help 2>$null | Out-String
+    if ($pipHelp -notmatch '--uploaded-prior-to') {
+        Write-Message  -Message  "This pip is too old for the $days day release cooldown (needs --uploaded-prior-to), installing without it" -Type "WARNING"
+        return ""
+    }
+    Write-Message  -Message  "pip: installing only releases at least $days days old (JAMBOREE_MIN_RELEASE_AGE_DAYS=0 turns this off)" -Type "INFO"
+    return " --uploaded-prior-to P${days}D "
+}
+
+# npm option for the cooldown (--before works in every npm version)
+Function Get-NpmCooldownArgs {
+    $days = Get-MinReleaseAgeDays
+    if ($days -le 0) { return "" }
+    $before = (Get-Date).ToUniversalTime().AddDays(-$days).ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Write-Message  -Message  "npm: installing only releases at least $days days old (JAMBOREE_MIN_RELEASE_AGE_DAYS=0 turns this off)" -Type "INFO"
+    return " --before=$before "
+}
+
+Function Install-PythonPackage {
+    param([Parameter(Mandatory)][string]$Package, [switch]$NoCooldown)
+    $cooldown = ""
+    # an exact pin (frida==x.y.z) is a deliberate choice, so the cooldown only applies to unpinned installs
+    if (-not $NoCooldown) { $cooldown = Get-PipCooldownArgs }
+    $p = Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD\python\tools" -ArgumentList " -m pip install $cooldown$Package " -Wait -NoNewWindow -PassThru
+    if ($p.ExitCode -ne 0) {
+        Write-Message  -Message  "pip install $Package failed (exit code $($p.ExitCode))" -Type "ERROR"
+        if ($cooldown) { Write-Message  -Message  "If it needs a release newer than $(Get-MinReleaseAgeDays) days, set JAMBOREE_MIN_RELEASE_AGE_DAYS=0 and try again" -Type "WARNING" }
+    }
+}
+
+############# Find-JamboreeFunction
+# -Command: an exact (case-insensitive) function name wins, otherwise every function whose name contains it
+Function Find-JamboreeFunction {
+    param([string]$Name, [string[]]$Candidates)
+    $exact = @($Candidates | Where-Object { $_ -eq $Name })
+    if ($exact.Count -gt 0) { return $exact }
+    return @($Candidates | Where-Object { $_ -like "*$Name*" })
+}
+
+############# Update checks
+# Hosts that appear in NewText but not in OldText: what a new version of the script would start contacting
+Function Get-NewUrlHosts {
+    param([string]$OldText, [string]$NewText)
+    $pattern = 'https?://([A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9])'
+    $oldHosts = @([regex]::Matches($OldText, $pattern) | ForEach-Object { $_.Groups[1].Value.ToLower() } | Sort-Object -Unique)
+    $newHosts = @([regex]::Matches($NewText, $pattern) | ForEach-Object { $_.Groups[1].Value.ToLower() } | Sort-Object -Unique)
+    return @($newHosts | Where-Object { $oldHosts -notcontains $_ })
+}
+
+# Is this file a complete JAMBOREE script that parses?
+Function Test-JamboreeUpdateFile {
+    param([Parameter(Mandatory)][string]$Path)
+    $result = [PSCustomObject]@{ Ok = $false; Version = $null; Sha256 = $null; Reason = $null }
+    $text = Get-Content -Path $Path -Raw -ErrorAction SilentlyContinue
+    if (-not $text) { $result.Reason = "the file is empty or unreadable"; return $result }
+    if ($text -match '\$Global:VerNum\s*=\s*''([^'']*)''') { $result.Version = $Matches[1] }
+    else { $result.Reason = "it has no version line, so it is not a JAMBOREE script"; return $result }
+    $parseErrors = $null
+    [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$parseErrors) | Out-Null
+    if ($parseErrors.Count -gt 0) {
+        $result.Reason = "it has $($parseErrors.Count) syntax error(s), first at line $($parseErrors[0].Extent.StartLineNumber)"
+        return $result
+    }
+    $result.Sha256 = (Get-FileHash -Path $Path -Algorithm SHA256).Hash
+    $result.Ok = $true
+    return $result
+}
+
 ############# CHECK JAVA FOR NEO4J
 Function CheckJavaNeo4j {
    if (-not(Test-Path -Path "$VARCD\jdk_neo4j" )) {
@@ -787,13 +870,12 @@ Function CheckFrida {
 	 if (-not(Test-Path -Path "$VARCD\python\tools\Lib\site-packages\frida" )) {
 			# for frida/AVD
 			Write-Message  -Message  "Installing objection and python-xz needed for AVD" -Type "INFO"
-			
-            Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD\python\tools" -ArgumentList " -m pip install objection " -wait -NoNewWindow
-            # for Frida Android Binary
-            Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD\python\tools" -ArgumentList " -m pip install python-xz " -wait -NoNewWindow
+			Install-PythonPackage "objection"
+			# for Frida Android Binary
+			Install-PythonPackage "python-xz"
 			Write-Message  -Message  "Installing frida-tools" -Type "INFO"
-			Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD\python\tools" -ArgumentList " -m pip install frida==17.9.10 " -wait -NoNewWindow
-			Start-Process -FilePath "$VARCD\python\tools\python.exe" -WorkingDirectory "$VARCD\python\tools" -ArgumentList " -m pip install frida-tools " -wait -NoNewWindow
+			Install-PythonPackage "frida==17.9.10" -NoCooldown
+			Install-PythonPackage "frida-tools"
 	 }
 }				
 
@@ -1795,6 +1877,8 @@ function Get-ScriptPathFromCallStack {
 ############# UpdateJAMBO
 # Safe self-update: the download replaces this script only if it is a complete JAMBOREE script that parses.
 # The current script is kept as JAMBOREE.ps1.previous so an update can be rolled back.
+# An update is how malware reaches users who trust a program (Notepad++ in 2025), so an update from a
+# mirror (JAMBOREE_UPDATE_URL) also needs JAMBOREE_UPDATE_SHA256 to match, or a yes in the confirmation.
 Function UpdateJAMBO {
 $JAMBOPATH = Get-ScriptPathFromCallStack
 if (-not $JAMBOPATH) {
@@ -1810,19 +1894,45 @@ catch {
     Write-Message  -Message  "Update download failed, keeping the current version: $($_.Exception.Message)" -Type "ERROR"
     return
 }
-$newContent = Get-Content -Path $newFile -Raw -ErrorAction SilentlyContinue
-if ("$newContent" -notmatch '\$Global:VerNum\s*=\s*''([^'']*)''') {
-    Write-Message  -Message  "The download is not a JAMBOREE script (no version line), keeping the current version" -Type "ERROR"
+$check = Test-JamboreeUpdateFile -Path $newFile
+if (-not $check.Ok) {
+    Write-Message  -Message  "The download cannot be used ($($check.Reason)), keeping the current version" -Type "ERROR"
+    Remove-Item -Path $newFile -Force -ErrorAction SilentlyContinue
     return
 }
-$newVersion = $Matches[1]
-$parseErrors = $null
-[System.Management.Automation.Language.Parser]::ParseFile($newFile, [ref]$null, [ref]$parseErrors) | Out-Null
-if ($parseErrors.Count -gt 0) {
-    Write-Message  -Message  "The downloaded script has $($parseErrors.Count) syntax error(s), first at line $($parseErrors[0].Extent.StartLineNumber): keeping the current version" -Type "ERROR"
-    return
+$newVersion = $check.Version
+$newSha256  = $check.Sha256
+$newHosts = @(Get-NewUrlHosts -OldText (Get-Content -Path $JAMBOPATH -Raw) -NewText (Get-Content -Path $newFile -Raw))
+if ($newHosts.Count -gt 0) {
+    Write-Message  -Message  "The new version contacts hosts the current one does not: $($newHosts -join ', ')" -Type "WARNING"
 }
-$newSha256 = (Get-FileHash -Path $newFile -Algorithm SHA256).Hash
+if ($Global:UpdateUrl -ne $Global:DefaultUpdateUrl) {
+    Write-Message  -Message  "Updating from a mirror ($Global:UpdateUrl), not from GitHub" -Type "WARNING"
+    $pin = "$env:JAMBOREE_UPDATE_SHA256".Trim()
+    if ($pin) {
+        if ($newSha256 -ne $pin) {
+            Write-Message  -Message  "SHA-256 mismatch: JAMBOREE_UPDATE_SHA256 is $pin but the download is $newSha256, keeping the current version" -Type "ERROR"
+            Remove-Item -Path $newFile -Force -ErrorAction SilentlyContinue
+            return
+        }
+        Write-Message  -Message  "SHA-256 matches JAMBOREE_UPDATE_SHA256" -Type "INFO"
+    }
+    elseif ( $Global:NOGUI -eq '1' ) {
+        Write-Message  -Message  "An update from a mirror needs JAMBOREE_UPDATE_SHA256 set to the SHA-256 you expect (the download is $newSha256), keeping the current version" -Type "ERROR"
+        Remove-Item -Path $newFile -Force -ErrorAction SilentlyContinue
+        return
+    }
+    else {
+        $wshell = New-Object -ComObject Wscript.Shell
+        $hostsLine = if ($newHosts.Count -gt 0) { "`nNew hosts: $($newHosts -join ', ')" } else { "" }
+        $answer = $wshell.Popup("Update from a mirror, not from GitHub?`n$Global:UpdateUrl`nVersion $newVersion`nSHA-256 $newSha256$hostsLine", 0, "Wait!", 48+1)
+        if ($answer -ne 1) {
+            Write-Message  -Message  "Not updating" -Type "INFO"
+            Remove-Item -Path $newFile -Force -ErrorAction SilentlyContinue
+            return
+        }
+    }
+}
 Write-Message  -Message  "Updating $Global:VerNum -> $newVersion (SHA-256 $newSha256)" -Type "INFO"
 Copy-Item -Path $JAMBOPATH -Destination "$JAMBOPATH.previous" -Force
 Write-Message  -Message  "Previous version saved as $JAMBOPATH.previous (copy it back over JAMBOREE.ps1 to roll back)" -Type "INFO"
@@ -2584,7 +2694,7 @@ Function CheckPIAGENT {
     try {
         if (-not (Test-Path -Path "$VARCD\.pi")) {
             $steps = @(
-                @{ Msg = "Installing Pi Coding Agent";             Exe = $npm; Args = "install -g --ignore-scripts @earendil-works/pi-coding-agent" },
+                @{ Msg = "Installing Pi Coding Agent";             Exe = $npm; Args = "install -g --ignore-scripts$(Get-NpmCooldownArgs) @earendil-works/pi-coding-agent" },
                 @{ Msg = "Installing pi-better-compact extension"; Exe = $pi;  Args = "install npm:pi-better-compact" },
                 @{ Msg = "Installing pi-continue extension";       Exe = $pi;  Args = "install npm:pi-continue" },
                 @{ Msg = "Updating Pi Agent extensions";           Exe = $pi;  Args = "update --extensions" }
@@ -2757,8 +2867,7 @@ if ($Command) {
     $allFuncs = (Get-ChildItem Function:\).Name | Where-Object { $Global:BuiltinFunctionNames -notcontains $_ } | Sort-Object
 
     # An exact (case-insensitive) name wins; otherwise a substring is accepted only if it names one function
-    $matchedFuncs = @($allFuncs | Where-Object { $_ -eq $Command })
-    if ($matchedFuncs.Count -eq 0) { $matchedFuncs = @($allFuncs | Where-Object { $_ -like "*$Command*" }) }
+    $matchedFuncs = @(Find-JamboreeFunction -Name $Command -Candidates $allFuncs)
 
     if ($matchedFuncs.Count -eq 1) {
         Write-Message -Type "INFO" -Message "Executing: $($matchedFuncs[0])"

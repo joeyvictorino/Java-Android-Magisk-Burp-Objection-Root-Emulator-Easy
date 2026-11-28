@@ -58,7 +58,16 @@ folder removes them.
   deleted. Other downloads are only checked for complete size. The log says which applies to each download.
 - **Update JAMBOREE** downloads the script from GitHub, or from `JAMBOREE_UPDATE_URL`. It replaces your copy
   only if the download is a complete JAMBOREE script that parses. It keeps your current copy as
-  `JAMBOREE.ps1.previous`.
+  `JAMBOREE.ps1.previous`, logs the SHA-256 of what it installed, and lists any hosts the new version contacts
+  that the old one did not.
+- An update from a mirror is not trusted just because it parses. Set `JAMBOREE_UPDATE_SHA256` to the SHA-256 you
+  expect and the update is refused if it differs. Without it, the GUI asks you to confirm the URL, version and
+  SHA-256, and a headless update (`-Headless 1`) is refused. Updaters are a favourite target: the 2025 Notepad++
+  compromise reached users through its update channel.
+- **Release cooldown.** `pip` and `npm` installs skip releases newer than 3 days (`--uploaded-prior-to` and
+  `--before`), because a compromised package is usually found and pulled within days. Set
+  `JAMBOREE_MIN_RELEASE_AGE_DAYS` to change the number of days, or to `0` to turn it off. Exact pins such as
+  `frida==17.9.10` are not delayed. A cooldown is not proof of safety: it only avoids being first.
 - On every start, JAMBOREE fetches the latest script from the same address to compare version numbers
   (3-second timeout).
 

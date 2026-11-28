@@ -28,6 +28,9 @@ captured traffic or private APKs. For security problems, see [SECURITY.md](SECUR
 
   It fails if `JAMBOREE.ps1` doesn't parse, reads as different code when read as Windows-1252 (so avoid characters
   such as em dashes and emoji in strings), or if a button runs a function that doesn't exist.
+  `Test-Jamboree.ps1` and `Test-Headless.ps1` in the same folder run the real code (downloads and checksums,
+  updates, the release cooldown, `-Command`, and a headless run). To test a function, add its name to
+  `$functionNames` in `Test-Jamboree.ps1`: it is cut out of `JAMBOREE.ps1`, so the tests run the shipped code.
 - Click the buttons you changed on a real Windows machine and say so in the pull request.
 
 ## Conventions in JAMBOREE.ps1
@@ -36,6 +39,8 @@ captured traffic or private APKs. For security problems, see [SECURITY.md](SECUR
   `$asset = Get-GitHubReleaseAsset -Repo "owner/name" -Like "pattern"`, then
   `downloadFile $asset.Url $file $asset.Sha256`. For anything else, pass the publisher's SHA-256 to
   `downloadFile` when one exists.
+- **pip and npm installs:** use `Install-PythonPackage` for pip, and add `$(Get-NpmCooldownArgs)` to npm install
+  commands, so the release cooldown applies. Pin an exact version only on purpose.
 - **Servers:** make anything that listens on a port bind to `$Global:BindHost` (127.0.0.1 unless the user
   sets `JAMBOREE_BIND_HOST`), never to `0.0.0.0`.
 - **Changes outside the JAMBOREE folder:** avoid them. If one is needed, add it to the table in
