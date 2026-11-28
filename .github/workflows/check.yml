@@ -11,7 +11,7 @@ jobs:
   jamboree:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Static checks for JAMBOREE.ps1 (Windows PowerShell 5.1)
         shell: powershell
         run: .\.github\scripts\Check-Jamboree.ps1
