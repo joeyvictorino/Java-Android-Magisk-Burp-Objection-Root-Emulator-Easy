@@ -10,6 +10,12 @@ $Global:BuiltinFunctionNames = (Get-ChildItem Function:\).Name
 # -Headless 1: run -Command without the GUI or popups
 if ($Headless) { $Global:NOGUI = '1' }
 
+# Address the local AI servers JAMBOREE starts (Ollama, LM Studio) listen on. Default: this PC only.
+# To reach them from other machines on purpose, set JAMBOREE_BIND_HOST=0.0.0.0 before starting JAMBOREE.
+$Global:BindHost = if ($env:JAMBOREE_BIND_HOST) { $env:JAMBOREE_BIND_HOST } else { "127.0.0.1" }
+# Where Update JAMBOREE and the version check download the script. Set JAMBOREE_UPDATE_URL to use a mirror.
+$Global:UpdateUrl = if ($env:JAMBOREE_UPDATE_URL) { $env:JAMBOREE_UPDATE_URL } else { "https://github.com/freeload101/Java-Android-Magisk-Burp-Objection-Root-Emulator-Easy/raw/refs/heads/main/JAMBOREE.ps1" }
+
 # function for messages
 #$ErrorActionPreference="Continue"
 $Global:VerNum = 'JAMBOREE 5.9.4'
@@ -1386,6 +1392,22 @@ Function PullCert {
     Start-Process -FilePath "$env:SYSTEMROOT\System32\certutil.exe" -ArgumentList  " -user -addstore `"Root`"    `"$VARCD\BURP.der`"  "  -NoNewWindow -Wait
 }
 
+############# RemoveBurpCA
+# Undoes the one JAMBOREE change that affects all of Windows: PullCert makes this Windows user trust Burp's
+# CA certificate, so anyone holding that Burp install's CA key could intercept this user's HTTPS traffic.
+Function RemoveBurpCA {
+    $burpCAs = @(Get-ChildItem -Path Cert:\CurrentUser\Root | Where-Object { $_.Subject -like "*CN=PortSwigger CA*" })
+    if ($burpCAs.Count -eq 0) {
+        Write-Message  -Message  "No PortSwigger (Burp) CA certificate is trusted for this Windows user" -Type "INFO"
+        return
+    }
+    foreach ($ca in $burpCAs) {
+        Write-Message  -Message  "Removing Burp CA $($ca.Thumbprint) (valid until $($ca.NotAfter)) from this user's trusted root certificates" -Type "WARNING"
+        Start-Process -FilePath "$env:SYSTEMROOT\System32\certutil.exe" -ArgumentList  " -user -delstore Root $($ca.Thumbprint) "  -NoNewWindow -Wait
+    }
+    Write-Message  -Message  "Done. Starting Burp from JAMBOREE trusts its CA again" -Type "INFO"
+}
+
 ############# ZAPCheck
 Function ZAPCheck {
     CheckJava
@@ -1771,10 +1793,41 @@ function Get-ScriptPathFromCallStack {
 }
 
 ############# UpdateJAMBO
+# Safe self-update: the download replaces this script only if it is a complete JAMBOREE script that parses.
+# The current script is kept as JAMBOREE.ps1.previous so an update can be rolled back.
 Function UpdateJAMBO {
 $JAMBOPATH = Get-ScriptPathFromCallStack
-Write-Message  -Message  "Downloading latest JAMBOREE to $JAMBOPATH" -Type "INFO"
-Invoke-WebRequest -Method GET -Uri 'https://github.com/freeload101/Java-Android-Magisk-Burp-Objection-Root-Emulator-Easy/raw/main/JAMBOREE.ps1' -OutFile "$JAMBOPATH"
+if (-not $JAMBOPATH) {
+    Write-Message  -Message  "JAMBOREE was not started from a .ps1 file (for example with iex): save JAMBOREE.ps1 to a folder and run it from there to update" -Type "ERROR"
+    return
+}
+$newFile = "$env:TEMP\JAMBOREE.update.ps1"
+Write-Message  -Message  "Downloading latest JAMBOREE from $Global:UpdateUrl" -Type "INFO"
+try {
+    Invoke-WebRequest -Method GET -Uri $Global:UpdateUrl -OutFile $newFile -UseBasicParsing
+}
+catch {
+    Write-Message  -Message  "Update download failed, keeping the current version: $($_.Exception.Message)" -Type "ERROR"
+    return
+}
+$newContent = Get-Content -Path $newFile -Raw -ErrorAction SilentlyContinue
+if ("$newContent" -notmatch '\$Global:VerNum\s*=\s*''([^'']*)''') {
+    Write-Message  -Message  "The download is not a JAMBOREE script (no version line), keeping the current version" -Type "ERROR"
+    return
+}
+$newVersion = $Matches[1]
+$parseErrors = $null
+[System.Management.Automation.Language.Parser]::ParseFile($newFile, [ref]$null, [ref]$parseErrors) | Out-Null
+if ($parseErrors.Count -gt 0) {
+    Write-Message  -Message  "The downloaded script has $($parseErrors.Count) syntax error(s), first at line $($parseErrors[0].Extent.StartLineNumber): keeping the current version" -Type "ERROR"
+    return
+}
+$newSha256 = (Get-FileHash -Path $newFile -Algorithm SHA256).Hash
+Write-Message  -Message  "Updating $Global:VerNum -> $newVersion (SHA-256 $newSha256)" -Type "INFO"
+Copy-Item -Path $JAMBOPATH -Destination "$JAMBOPATH.previous" -Force
+Write-Message  -Message  "Previous version saved as $JAMBOPATH.previous (copy it back over JAMBOREE.ps1 to roll back)" -Type "INFO"
+Copy-Item -Path $newFile -Destination $JAMBOPATH -Force
+Remove-Item -Path $newFile -Force -ErrorAction SilentlyContinue
 Write-Message -Message "Restarting" -Type "INFO"
 Start-Sleep -Seconds 1
 Set-Variable -Name ErrorActionPreference -Value SilentlyContinue
@@ -1932,7 +1985,17 @@ Function WipeForwardRules {
 			CheckAdmin
 			Write-Message  -Message  "About to clear the following interface portproxy rules..." -Type "ERROR"
 			Start-Process -FilePath "netsh"  -ArgumentList "  interface portproxy show all   " -wait -NoNewWindow
-			Start-Sleep 10
+			# this removes every portproxy rule on the PC, not only JAMBOREE's: save them first so they can be restored
+			$portproxyBackup = "$VARCD\portproxy-backup-$(Get-Date -Format yyyyMMdd-HHmmss).txt"
+			netsh interface portproxy dump | Out-File -FilePath $portproxyBackup -Encoding ascii
+			Write-Message  -Message  "Saved the current rules to $portproxyBackup (restore with: netsh -f `"$portproxyBackup`")" -Type "INFO"
+			if ( $Global:NOGUI -ne '1' ) {
+				$wshell = New-Object -ComObject Wscript.Shell
+				if ($wshell.Popup("Delete ALL netsh portproxy rules on this PC?`nA backup was saved to $portproxyBackup", 0, "Wait!", 48+1) -ne 1) {
+					Write-Message  -Message  "Not clearing portproxy rules" -Type "INFO"
+					return
+				}
+			}
 			$output = netsh interface portproxy show all | ForEach-Object {
 			$_ -replace '^\s+','' -replace '\s+$',''
 			} | Where-Object {$_ -match '\S'} | ConvertFrom-String -PropertyNames @('ListenAddress','ListenPort','ConnectAddress','ConnectPort') -Delimiter '\s+'
@@ -1946,7 +2009,7 @@ Function WipeForwardRules {
 Function CheckVer {
 	Write-Message  -Message  "Checking for updates.." -Type "INFO"
     # Download the PS1 file content from GitHub
-    $scriptContent = Invoke-WebRequest -Uri "https://github.com/freeload101/Java-Android-Magisk-Burp-Objection-Root-Emulator-Easy/raw/refs/heads/main/JAMBOREE.ps1" -UseBasicParsing -TimeoutSec 3 | Select-Object -ExpandProperty Content
+    $scriptContent = Invoke-WebRequest -Uri $Global:UpdateUrl -UseBasicParsing -TimeoutSec 3 | Select-Object -ExpandProperty Content
 
 
     if ($scriptContent -match '\$Global:VerNum\s+\=\s+''(.*)''') {
@@ -2101,6 +2164,11 @@ function ADBCheckBin{
 
 ############# EXECheckOllama
 function EXECheckOllama{
+  # the Ollama started from here inherits these; OLLAMA_HOST keeps the API on this PC unless JAMBOREE_BIND_HOST says otherwise
+  $env:OLLAMA_MODELS          = "$VARCD\Ollama\.ollama"
+  $env:OLLAMA_HOST            = "$Global:BindHost"
+  $env:OLLAMA_KEEP_ALIVE      = "-1"
+  $env:OLLAMA_FLASH_ATTENTION = "1"
   if (-not(Test-Path -Path "$VARCD\Ollama" )) {
 	try {
 		Write-Message "Downloading Ollama" -Type "INFO"
@@ -2118,11 +2186,12 @@ function EXECheckOllama{
 		
 		Remove-Item -Path "$env:USERPROFILE\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Ollama.lnk" -Force -ErrorAction SilentlyContinue |Out-Null
 		
-		Write-Message "Setting .ollama OLLAMA_MODELS System.Environment to $VARCD\Ollama\ and listen on 0.0.0.0" -Type "INFO"
-		[System.Environment]::SetEnvironmentVariable("OLLAMA_MODELS", "$VARCD\Ollama\.ollama", [System.EnvironmentVariableTarget]::Machine)
-		[System.Environment]::SetEnvironmentVariable("OLLAMA_HOST", "0.0.0.0", [System.EnvironmentVariableTarget]::Machine)
-		[System.Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", "-1", [System.EnvironmentVariableTarget]::Machine)
-		[System.Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", [System.EnvironmentVariableTarget]::Machine)
+		# User scope: no admin needed and only this Windows user is affected
+		Write-Message "Saving OLLAMA_MODELS=$VARCD\Ollama\.ollama and OLLAMA_HOST=$Global:BindHost for this Windows user" -Type "INFO"
+		[System.Environment]::SetEnvironmentVariable("OLLAMA_MODELS", "$VARCD\Ollama\.ollama", [System.EnvironmentVariableTarget]::User)
+		[System.Environment]::SetEnvironmentVariable("OLLAMA_HOST", "$Global:BindHost", [System.EnvironmentVariableTarget]::User)
+		[System.Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", "-1", [System.EnvironmentVariableTarget]::User)
+		[System.Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", [System.EnvironmentVariableTarget]::User)
 		
 		}
 			catch {
@@ -2268,8 +2337,8 @@ Function CheckLMStudio {
     Start-Process -FilePath $LMSBinPath -ArgumentList "daemon","up" -NoNewWindow -Wait
     Write-Message -Type "INFO" -Message "daemon up complete."
 
-    Write-Message -Type "INFO" -Message "Running: lms server start --bind 0.0.0.0 --cors --port $ApiPort ..."
-    $SrvProc = Start-Process -FilePath $LMSBinPath -ArgumentList "server","start","--bind","0.0.0.0","--cors","--port","$ApiPort" -NoNewWindow -PassThru
+    Write-Message -Type "INFO" -Message "Running: lms server start --bind $Global:BindHost --cors --port $ApiPort ..."
+    $SrvProc = Start-Process -FilePath $LMSBinPath -ArgumentList "server","start","--bind","$Global:BindHost","--cors","--port","$ApiPort" -NoNewWindow -PassThru
     Write-Message -Type "INFO" -Message "lms server PID: $($SrvProc.Id)"
 
     [int]$elapsed = 0; [bool]$portOpen = $false
@@ -2279,7 +2348,7 @@ Function CheckLMStudio {
         Write-Message -Type "INFO" -Message "Waiting for port $ApiPort ... $elapsed / 30 sec"
     }
 
-    if ($portOpen) { Write-Message -Type "INFO" -Message "LM Studio API UP: http://0.0.0.0:${ApiPort}/v1" } else { Write-Message -Type "WARNING" -Message "Port $ApiPort not open after 30 sec - may still be loading." }
+    if ($portOpen) { Write-Message -Type "INFO" -Message "LM Studio API UP: http://${Global:BindHost}:${ApiPort}/v1" } else { Write-Message -Type "WARNING" -Message "Port $ApiPort not open after 30 sec - may still be loading." }
     Write-Message -Type "INFO" -Message "CheckLMStudio complete."
 }
 
@@ -2582,6 +2651,7 @@ Function JamboreeDoctor {
     function Report-Check([string]$Status, [string]$What, [string]$Fix) {
         switch ($Status) {
             "OK"      { Write-Message -Type "INFO"    -Message "[  OK  ] $What" }
+            "NOTE"    { Write-Message -Type "WARNING" -Message "[ NOTE ] $What" }
             "MISSING" { $script:doctorMissing++; Write-Message -Type "WARNING" -Message "[ MISS ] $What -> $Fix" }
             default   { $script:doctorFail++;    Write-Message -Type "ERROR"   -Message "[ FAIL ] $What -> $Fix" }
         }
@@ -2651,6 +2721,28 @@ Function JamboreeDoctor {
     if (Test-Path -Path "$VARCD\BURP.der") { Report-Check "OK" "Burp CA certificate ($VARCD\BURP.der)" }
     else { Report-Check "MISSING" "Burp CA certificate" "start Burp so JAMBOREE can pull its certificate" }
 
+    # Changes outside the JAMBOREE folder and network exposure (see SECURITY.md)
+    $burpCAs = @(Get-ChildItem -Path Cert:\CurrentUser\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like "*CN=PortSwigger CA*" })
+    if ($burpCAs.Count -gt 0) { Report-Check "NOTE" "Windows trusts $($burpCAs.Count) Burp CA certificate(s) for this user: click Remove Burp CA from Windows when you finish testing" }
+    foreach ($scope in "User", "Machine") {
+        $ollamaHost = [System.Environment]::GetEnvironmentVariable("OLLAMA_HOST", $scope)
+        if ($ollamaHost -and $ollamaHost -notmatch '^(127\.0\.0\.1|localhost|\[?::1\]?)(:\d+)?$') {
+            if ($env:JAMBOREE_BIND_HOST) { Report-Check "NOTE" "OLLAMA_HOST=$ollamaHost ($scope) exposes Ollama to the network, as JAMBOREE_BIND_HOST asks" }
+            else { Report-Check "FAIL" "OLLAMA_HOST=$ollamaHost ($scope) exposes Ollama to the network" "remove it or set it to 127.0.0.1 in System Properties > Environment Variables (Machine needs admin), then restart Ollama" }
+        }
+    }
+    $knownPorts = @{ 1234 = "LM Studio"; 11434 = "Ollama"; 8080 = "Burp proxy"; 8081 = "ZAP"; 7474 = "Neo4j"; 7687 = "Neo4j"; 5439 = "PostgreSQL"; 5491 = "RMS"; 8000 = "SillyTavern" }
+    $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $knownPorts.ContainsKey([int]$_.LocalPort) })
+    foreach ($l in $listeners) {
+        $proc = (Get-Process -Id $l.OwningProcess -ErrorAction SilentlyContinue).ProcessName
+        $where = "port $($l.LocalPort) (usually $($knownPorts[[int]$l.LocalPort]); process $proc)"
+        if (@("0.0.0.0", "::") -contains $l.LocalAddress) {
+            if ($env:JAMBOREE_BIND_HOST) { Report-Check "NOTE" "$where listens on all network interfaces, as JAMBOREE_BIND_HOST asks" }
+            else { Report-Check "FAIL" "$where listens on all network interfaces, so other machines can reach it" "restart it from JAMBOREE (it binds to 127.0.0.1) or block the port in Windows Firewall" }
+        }
+        else { Report-Check "OK" "$where listens on $($l.LocalAddress) only" }
+    }
+
     if ($script:doctorFail -eq 0) { Write-Message -Type "INFO" -Message "Doctor: no problems found ($script:doctorMissing not installed)" }
     else { Write-Message -Type "ERROR" -Message "Doctor: $script:doctorFail problem(s), $script:doctorMissing not installed" }
 }
@@ -2718,6 +2810,7 @@ $ButtonsCol1 = @(
     @{Text="X86_64 AVD"; Action={AVDStart -Arch "x86_64"}},
     @{Text="RootAVD/Install Magisk"; Action={RootAVD}},
     @{Text="Upload BURP.pem as System Cert"; Action={CertPush}},
+    @{Text="Remove Burp CA from Windows"; Action={RemoveBurpCA}},
     @{Text="Force Traffic to BURP"; Action={Startiptables}},
     @{Text="RMS: Runtime Mobile Security"; Action={StartRMS}},
     @{Text="Start Frida-Server"; Action={StartFrida}},

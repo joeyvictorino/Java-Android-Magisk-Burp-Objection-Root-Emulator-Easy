@@ -20,7 +20,20 @@ if ($parseErrors.Count -gt 0) {
     }
     exit 1
 }
-Write-Host "OK: $file parses with no errors"
+Write-Host "OK: $file parses with no errors (system code page: $([System.Text.Encoding]::Default.WebName))"
+
+# 1b. Windows PowerShell 5.1 reads a .ps1 without a byte-order mark in the PC's ANSI code page. On a
+#     Western-locale PC that is Windows-1252, where UTF-8 punctuation such as an em dash ends in byte
+#     0x94, which decodes to a curly quote that PowerShell treats as the end of a string.
+$cp1252Errors = $null
+[System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::GetEncoding(1252)), [ref]$null, [ref]$cp1252Errors) | Out-Null
+if ($cp1252Errors.Count -gt 0) {
+    foreach ($e in $cp1252Errors) {
+        Write-Host "::error file=$file,line=$($e.Extent.StartLineNumber)::When read as Windows-1252: $($e.Message)"
+    }
+    exit 1
+}
+Write-Host "OK: $file also parses when read as Windows-1252 (how Windows PowerShell 5.1 reads it on a Western-locale PC)"
 
 $defined = @{}
 $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |

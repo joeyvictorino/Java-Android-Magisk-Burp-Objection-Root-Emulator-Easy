@@ -51,6 +51,14 @@ body:
     validations:
       required: false
   - type: textarea
+    id: doctor
+    attributes:
+      label: JAMBOREE Doctor output
+      description: "Click JAMBOREE Doctor (or run: powershell -ExecutionPolicy Bypass -File .\\JAMBOREE.ps1 -Headless 1 -Command JamboreeDoctor) and paste the result. You can replace your Windows user name in paths. Never paste API keys or captured traffic."
+      render: text
+    validations:
+      required: false
+  - type: textarea
     id: additional
     attributes:
       label: Additional Information
